@@ -1607,11 +1607,14 @@ fn usage_query() -> Result<Value> {
     for p in &plans {
         let used = (p.limit - p.balance).max(0.0);
         total_left += p.balance;
-        let label = if p.plans > 1 {
+        let mut label = if p.plans > 1 {
             format!("{}（{} 个套餐叠加）", p.model, p.plans)
         } else {
             p.model.clone()
         };
+        if is_generic_quota_package(&p.model) {
+            label = format!("{label}（通用资源包）");
+        }
         let percent = if p.limit > 0.0 { p.balance / p.limit * 100.0 } else { 0.0 };
         // 不写 window 字段：宿主把未知窗口码原样当标题（会显示成 "model"），
         // 省略后标题回落到 label（模型名），分组仍由 group 承担。
@@ -1652,9 +1655,11 @@ fn classify(status: u16, body: &Value) -> Value {
     } else { raw };
     let code = body["error"]["code"].as_str().unwrap_or("")
         .to_string();
+    let quota_code = status == 402 || status == 434 || code == "402" || code == "434"
+        || raw.contains("Insufficient Balance");
     let kind = if status == 401 || status == 403 || code == "401" {
         "token_expired"
-    } else if status == 402 || code == "402" || raw.contains("Insufficient Balance") {
+    } else if quota_code {
         "quota_limited"
     } else if status == 429 {
         "quota_limited"
@@ -1663,7 +1668,7 @@ fn classify(status: u16, body: &Value) -> Value {
     };
     let mapped = match kind {
         "token_expired" => 401,
-        "quota_limited" => if status == 402 { 402 } else { 429 },
+        "quota_limited" => if status == 402 || status == 434 || code == "402" || code == "434" { 402 } else { 429 },
         _ => match status { 400 | 404 | 413 | 422 | 503 => status, _ => 502 },
     };
     json!({ "kind": kind, "status": mapped, "message": raw, "upstream_code": null, "reset_at": null })
@@ -1886,16 +1891,36 @@ fn quota_plans() -> Option<Vec<QuotaPlan>> {
     Some(acc)
 }
 
+/// 「大模型API」通用资源包：statistics 里的 resourceId 是 `LLMAPI`（及可能的派生 ID），
+/// 它不是模型名，也不应参与按模型命中的额度判定。
+fn is_generic_quota_package(id: &str) -> bool {
+    let id = id.trim().to_ascii_uppercase();
+    id == "LLMAPI" || id.starts_with("LLMAPI-") || id.starts_with("LLMAPI_")
+}
+
+/// 所有通用资源包的剩余额度合计。
+fn generic_quota_left(plans: &[QuotaPlan]) -> f64 {
+    plans
+        .iter()
+        .filter(|p| is_generic_quota_package(&p.model))
+        .map(|p| p.balance)
+        .sum()
+}
+
 /// 模型命中判定：允许请求名带后缀（如 `SCNet-Max-128k` → `SCNet-Max`），大小写不敏感。
+/// 通用资源包不是模型，不参与按模型命中判断。
 fn quota_plan_hit<'a>(plans: &'a [QuotaPlan], model: &str) -> Option<&'a QuotaPlan> {
     let lower = model.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
-    plans.iter().find(|p| {
-        let pm = p.model.to_ascii_lowercase();
-        pm == lower || lower.starts_with(&pm)
-    })
+    plans
+        .iter()
+        .filter(|p| !is_generic_quota_package(&p.model))
+        .find(|p| {
+            let pm = p.model.to_ascii_lowercase();
+            pm == lower || lower.starts_with(&pm)
+        })
 }
 
 fn plan_available_text(plans: &[QuotaPlan]) -> String {
@@ -1904,13 +1929,23 @@ fn plan_available_text(plans: &[QuotaPlan]) -> String {
     }
     plans
         .iter()
-        .map(|p| format!("{}(剩 {:.0})", p.model, p.balance))
+        .map(|p| {
+            if is_generic_quota_package(&p.model) {
+                format!("{}(通用资源包，剩 {:.0})", p.model, p.balance)
+            } else {
+                format!("{}(剩 {:.0})", p.model, p.balance)
+            }
+        })
         .collect::<Vec<_>>()
         .join(" / ")
 }
 
-/// 请求前预检（限制器核心）：模型不在免费额度清单 → 直接 402，不下发上游；
-/// 在清单但余额为 0 → 直接 402「额度已用尽」。读不到明细（KEY 登录）时放行，交给 402 兜底。
+/// 请求前预检（限制器核心）：按模型专属免费额度优先判定：
+/// - 命中模型且余额为 0 → 直接 402「专属免费额度已用尽」（即使通用资源包 LLMAPI 有余额，
+///   也不覆盖按模型专属免费额度，不下发上游）；
+/// - 命中模型且余额 > 0 → 放行；
+/// - 未命中模型 → 通用资源包有余额则放行，由上游判断是否支持；否则 402。
+/// 读不到明细（KEY 登录）时放行，交给 402/434 兜底。
 fn preflight_quota(model: &str) -> Option<Error> {
     if model.trim().is_empty() {
         return None;
@@ -1920,6 +1955,19 @@ fn preflight_quota(model: &str) -> Option<Error> {
         return None;
     }
     match quota_plan_hit(&plans, model) {
+        Some(p) if p.balance <= 0.0 => Some(
+            Error::http(
+                402,
+                format!(
+                    "模型「{model}」的专属免费额度已用尽（合计 {:.0} tokens 已用完，包含 {} 个套餐）｜通用资源包（LLMAPI）不覆盖该模型的专属免费额度；等待额度重置、领取活动券，或到控制台开启「超额后付费」。",
+                    p.limit,
+                    p.plans
+                ),
+            )
+            .with_code("quota_exhausted"),
+        ),
+        Some(_) => None,
+        None if generic_quota_left(&plans) > 0.0 => None,
         None => Some(
             Error::http(
                 402,
@@ -1930,18 +1978,6 @@ fn preflight_quota(model: &str) -> Option<Error> {
             )
             .with_code("quota_exhausted"),
         ),
-        Some(p) if p.balance <= 0.0 => Some(
-            Error::http(
-                402,
-                format!(
-                    "模型「{model}」的免费额度已用尽（合计 {:.0} tokens 已用完，包含 {} 个套餐）｜额度重置或领取活动券后即可继续。",
-                    p.limit,
-                    p.plans
-                ),
-            )
-            .with_code("quota_exhausted"),
-        ),
-        Some(_) => None,
     }
 }
 
@@ -1954,15 +1990,20 @@ fn quota_hint_error(model: &str, body: &Value) -> Error {
     match quota_plans() {
         Some(plans) if !model.is_empty() && quota_plan_hit(&plans, model).is_none() => {
             let avail = plan_available_text(&plans);
-            Error::http(
-                402,
-                format!("{raw}｜模型「{model}」不在当前账号的免费额度范围内（有额度的模型：{avail}）。换用免费模型，或到控制台为该模型开通额度。"),
-            )
-            .with_code("quota_exhausted")
+            let generic_left = generic_quota_left(&plans);
+            let has_generic = plans.iter().any(|p| is_generic_quota_package(&p.model));
+            let message = if has_generic && generic_left > 0.0 {
+                format!("{raw}｜模型「{model}」未命中按模型免费额度，但通用资源包仍有 {generic_left:.0} tokens；上游仍返回额度错误，请到超算互联网控制台确认该模型是否支持此资源包。")
+            } else if has_generic {
+                format!("{raw}｜模型「{model}」未命中按模型免费额度，且通用资源包已用尽（{avail}）。到控制台补充额度后即可继续。")
+            } else {
+                format!("{raw}｜模型「{model}」不在当前账号的免费额度范围内（有额度的模型：{avail}）。换用免费模型，或到控制台为该模型开通额度。")
+            };
+            Error::http(402, message).with_code("quota_exhausted")
         }
         Some(_) => Error::http(
             402,
-            format!("{raw}｜模型「{model}」的免费额度已用尽，等待额度重置或先领取活动券。"),
+            format!("{raw}｜模型「{model}」的免费额度已用尽，等待额度重置或先领取活动券；如确认继续调用，可到控制台「免费额度」开启「超额后付费」（按量计费）。"),
         )
         .with_code("quota_exhausted"),
         None => Error::http(
@@ -2155,7 +2196,10 @@ fn conversation(params: &mut Value) -> Result<()> {
         let bytes = response.bytes(1024 * 1024).unwrap_or_default();
         let v: Value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-        if status == 402 {
+        let quota_error = status == 402 || status == 434
+            || v["error"]["code"].as_str().is_some_and(|c| c == "402" || c == "434")
+            || v["code"].as_str().is_some_and(|c| c == "402" || c == "434");
+        if quota_error {
             let model = body["model"].as_str().unwrap_or("").to_string();
             return Err(redact(quota_hint_error(&model, &v), &protected));
         }

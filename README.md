@@ -4,21 +4,21 @@
 Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导入 ZIP 即可。
 
 - 插件 ID：`scnet-agent2api`　provider：`scnet`　许可：AGPL-3.0-only
-- 当前版本：**0.1.16**（客户端指纹 `4.5.0`）
-- 最新包：`dist/scnet-agent2api-0.1.16-wasm32-unknown-unknown.zip`
-  （326,540 字节，SHA256 `8f3958c6dc3526259f05181476bd56db48d952178e58bacc449451702d8f8d6a`）
+- 当前版本：**0.1.18**（客户端指纹 `4.5.0`）
+- 最新包：`dist/scnet-agent2api-0.1.18-wasm32-unknown-unknown.zip`
+  （324,745 字节，SHA256 `3a98bb98970373e29e99ba5dcb21273ebec81a9e65626fe435183074ed148eb1`）
 - 管理面：`https://www.scnet.cn`　模型面：`https://api.scnet.cn/api/llm/v1`（OpenAI 兼容，Bearer API Key）
-- 免费额度只覆盖 **GLM-5.3-Flash**、**SCNet-Max**；其余模型上游返回 402，插件归类为 `quota_limited`。
+- 按模型免费额度只覆盖 **GLM-5.3-Flash**、**SCNet-Max**；账号持有有效的 `LLMAPI` 通用资源包时，未单独设有按模型免费额度的模型（如 DeepSeek 系列）也可用（0.1.17 起该资源包有余额时预检放行，由上游判断模型是否支持）。按模型专属免费额度为 0 时即使通用资源包有余额也先本地 402 拦截；统计缺失/过期时上游 HTTP 434 归类为 `quota_exhausted`（0.1.18）。
 
 ## 功能
 
 - **账号登录**：账号密码（交互式图形验证码）、短信验证码、API KEY、导入凭据文件。
 - **额度统计**：按模型输出 `windows` / `quotaSources` / `totalLeft`，自动叠加同模型多个套餐；
-  **有效但剩余 0 的套餐保留窗口**，仅剔除过期/停用；无额度模型由预检直接拦截（HTTP 402 / `quota_exhausted`）。
+  **有效但剩余 0 的套餐保留窗口**，仅剔除过期/停用；无额度模型由预检直接拦截（HTTP 402 / `quota_exhausted`），但 `LLMAPI` 通用资源包有余额时不按模型拦截；上游 HTTP 434（免费额度已用尽或过期）同样归类为 `quota_exhausted`（402）并提示额度重置 / 超额后付费。
 - **模型目录**：`/api/llm/v1/models`（需账号鉴权，`refresh_uses_account: true`），当前约 32 个模型。
 - **活动签到**：每日首次续期自动领客户端活动券（幂等）；设备券按 `device_serial` 领取，缺失则跳过。
 - **会话续期**：按官方桌面端 3 小时节奏调用 `/acx/user/users/current-user-info?includeToken=true&refresh=true`，同步 `data.token` 与 Set-Cookie；仅 HTTP/业务码 401、业务码 1015 判过期并用桌面令牌 `tokenLogin` 重建；408/429/5xx/网络错误不误报重登。
-- **路由错误处理**：声明 8 条提供商级规则与错误分类；`402 quota_exhausted` 按 `model` 作用域冷却并切换账号，`login_required` 映射为 `relogin_required`。
+- **路由错误处理**：声明 8 条提供商级规则与错误分类；`402` / `434` → `quota_exhausted` 按 `model` 作用域冷却并切换账号，`login_required` 映射为 `relogin_required`。
 - 上游 gzip / deflate / brotli 响应自解；SSE 自动补 usage 帧，供 TTFT 与 tokens/s 统计。
 
 ## 四种登录
@@ -61,6 +61,7 @@ Rust → WASM（`wasm32-unknown-unknown`），Provider Plugin ABI v1，直接导
 node test-password-captcha.mjs   # 268 项断言：图形验证码交互、刷新、RSA 密文、完整落库
 node test-credential-import.mjs  # 28 项断言：凭据文件 / 粘贴 / 多文件导入
 node test-usage-mock.mjs partial # 额度窗口与限制器数据（也支持 zero / iso / pages / legacy）
+node test-llmapi-preflight.mjs partial # LLMAPI 通用资源包预检（也支持 zero / quota434 / dedicated_zero）
 node smoke-test.mjs              # 真机全链路（自动读取本机桌面登录态）
 ```
 
@@ -74,6 +75,8 @@ pwsh -NoProfile -File build.ps1 -SdkPath <Agent2Providers-main/wasm/sdk>
 
 ## 版本记录
 
+- **0.1.18**：修复上游 HTTP 434「免费额度已用尽或过期」被归类为 502 `upstream_error` 的问题：`434` 与 `quota_exhausted`（402）统一归类，按模型冷却并提供中文提示（额度重置 / 领取活动券 / 超额后付费）；预检改为**模型专属免费额度优先**——专属额度为 0 时即使 LLMAPI 通用资源包有余额也在本地 402 拦截，不再下发上游（通用资源包不覆盖专属免费模型）；额度窗口文案改为中性的「LLMAPI（通用资源包）」；新增 `quota434` / `dedicated_zero` 离线回归用例。
+- **0.1.17**：修复 `LLMAPI` 通用资源包被当成“模型”导致其他模型被预检拦截的问题：`LLMAPI`（含 `LLMAPI-*` 派生资源 ID）有余额时，未命中按模型免费额度的模型不再被预检拦截，由上游判断是否支持；402/434 归因与额度窗口文案标注通用资源包；新增离线回归测试 `test-llmapi-preflight.mjs`。
 - **0.1.16**：修复登录态频繁丢失：会话续期对齐官方 3 小时周期并加账号锁与缓存复查，`data.token` 优先写回（兼容 `accessToken`）；仅 401/1015 判过期并走无陈旧 Cookie 的 `tokenLogin`，暂时性 5xx/网络错误不再误报 `login_required`；`mgmt` 不再吸收失败响应的 Set-Cookie，支持删除过期 Cookie；查额度/签到/活动状态前按需续期，401 强制刷新重试一次；对话在暂时性续期失败时继续使用已有 API Key。
 - **0.1.15**：SDK 仓库停用 `beta` 分支并合并回 `main`；将 `Cargo.toml` 与默认 `build.ps1` 的 SDK 依赖从 `beta` 切回 `main`，修复默认构建 404；使用 12/29 最新 `main` SDK 编译验证通过，插件协议与功能无变化。
 - **0.1.14**：接入新版 SDK 标准化接口——`error_semantics` 改用 `attach_semantics` / `semantic` 声明 `login_required → relogin_required`（额度按模型独立计算，不声明账号级 `quota_exhausted`）；图形验证码交互改用 SDK `Qr::image_data_url`；WASM 导出 `a2a_message_limit`（128 MiB 通道上限）。
